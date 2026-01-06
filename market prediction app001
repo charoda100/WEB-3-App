@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IERC20 {
+    function transferFrom(address from,address to,uint256 amount) external returns(bool);
+    function transfer(address to,uint256 amount) external returns(bool);
+}
+
+// A single prediction market contract supporting multiple outcomes
+contract PredictionMarket {
+    address public creator;
+    string public eventDescription;
+    string[] public outcomes;
+    uint public bettingDeadline;
+    uint public totalStaked;
+    IERC20 public token;
+
+    bool public resolved;
+    uint public winningOutcomeIndex;
+
+    mapping(address => mapping(uint => uint)) public bets; // user => outcomeIndex => amount
+    mapping(uint => uint) public totalBetsPerOutcome; // outcomeIndex => amount
+
+    modifier onlyBeforeDeadline() {
+        require(block.timestamp < bettingDeadline, "Betting closed");
+        _;
+    }
+
+    modifier onlyAfterDeadline() {
+        require(block.timestamp >= bettingDeadline, "Betting open");
+        _;
+    }
+
+    modifier onlyCreator() {
+        require(msg.sender == creator, "Only creator");
+        _;
+    }
+
+    constructor(
+        string memory _eventDescription,
+        string[] memory _outcomes,
+        uint _bettingDeadline,
+        address _token
+    ) {
+        require(_bettingDeadline > block.timestamp, "Deadline in past");
+        require(_outcomes.length >= 2, "Need at least 2 outcomes");
+
+        creator = msg.sender;
+        eventDescription = _eventDescription;
+        outcomes = _outcomes;
+        bettingDeadline = _bettingDeadline;
+        token = IERC20(_token);
+    }
+
+    function placeBet(uint outcomeIndex, uint amount) external onlyBeforeDeadline {
+        require(outcomeIndex < outcomes.length, "Invalid outcome");
+        require(amount > 0, "Bet amount must be > 0");
+
+        // Transfer tokens from user to contract
+        require(token.transferFrom(msg.sender, address(this), amount), "Token transfer failed");
+
+        bets[msg.sender][outcomeIndex] += amount;
+        totalBetsPerOutcome[outcomeIndex] += amount;
+        totalStaked += amount;
+    }
+
+    // Resolve market by creator specifying winning outcome
+    // In a real MVP, oracle integration would be done here
+    function resolveMarket(uint _winningOutcomeIndex) external onlyCreator onlyAfterDeadline {
+        require(!resolved, "Already resolved");
+        require(_winningOutcomeIndex < outcomes.length, "Invalid outcome");
+        resolved = true;
+        winningOutcomeIndex = _winningOutcomeIndex;
+    }
+
+    // Users withdraw their winnings after resolution
+    function withdrawWinnings() external {
+        require(resolved, "Market not resolved");
+
+        uint userBet = bets[msg.sender][winningOutcomeIndex];
+        require(userBet > 0, "No winning bets");
+
+        // Calculate payout = userBet + proportional share of losing bets
+        uint winningPool = totalBetsPerOutcome[winningOutcomeIndex];
+        uint payout = (userBet * totalStaked) / winningPool;
+
+        // Reset user's winning bet to prevent double withdrawal
+        bets[msg.sender][winningOutcomeIndex] = 0;
+
+        require(token.transfer(msg.sender, payout), "Payout transfer failed");
+    }
+
+    // View functions:
+    function getOutcomes() external view returns (string[] memory) {
+        return outcomes;
+    }
+
+    function userBetOnOutcome(address user, uint outcomeIndex) external view returns (uint) {
+        return bets[user][outcomeIndex];
+    }
+}
+
+// Factory contract to deploy new markets
+contract PredictionMarketFactory {
+    event MarketCreated(address marketAddress, string eventDescription);
+
+    address public tokenAddress; // The token used e.g. stablecoin or ETH wrapper, set by factory owner
+    address public owner;
+
+    PredictionMarket[] public markets;
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    constructor(address _tokenAddress) {
+        owner = msg.sender;
+        tokenAddress = _tokenAddress;
+    }
+
+    function createMarket(
+        string memory _eventDescription,
+        string[] memory _outcomes,
+        uint _bettingDeadline
+    ) external returns (address) {
+        PredictionMarket market = new PredictionMarket(
+            _eventDescription,
+            _outcomes,
+            _bettingDeadline,
+            tokenAddress
+        );
+
+        markets.push(market);
+        emit MarketCreated(address(market), _eventDescription);
+        return address(market);
+    }
+
+    function getMarkets() external view returns (PredictionMarket[] memory) {
+        return markets;
+    }
+
+    function setTokenAddress(address _tokenAddress) external onlyOwner {
+        tokenAddress = _tokenAddress;
+    }
+}
